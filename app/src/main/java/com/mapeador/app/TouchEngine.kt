@@ -1,182 +1,119 @@
 package com.mapeador.app
 
-import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
-import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 
-/**
- * Motor de multitoque. Cada "dedo" tem um id. A cada quadro monta UM gesto com todos os
- * dedos ativos (continuando os traços anteriores), porque um gesto novo cancela os em andamento.
- */
-class TouchEngine(private val service: AccessibilityService) {
+/** Multitoque via Shizuku: monta os eventos e manda para o InjectorService. */
+class TouchEngine : TouchBackend {
 
-    private class Ptr(var x: Float, var y: Float) {
-        var tx = x
-        var ty = y
-        var stroke: GestureDescription.StrokeDescription? = null
-        var releasing = false
-        var frames = 0
-        /** Reinício pendente: x, y, alvoX, alvoY. */
-        var restart: FloatArray? = null
-    }
+    private class Slot(val id: Int, val pid: Int, var x: Float, var y: Float)
 
     private val handler = Handler(Looper.getMainLooper())
-    private val pointers = LinkedHashMap<Int, Ptr>()
-    private var inFlight = false
+    private val slots = ArrayList<Slot>()
+    private var downTime = 0L
+    private var dirty = false
+    private var scheduled = false
 
-    var frameMs = 16L
+    var frameMs = 8L
     var maxX = 1080f
     var maxY = 1920f
 
     private fun cx(v: Float) = v.coerceIn(0f, maxX - 1f)
     private fun cy(v: Float) = v.coerceIn(0f, maxY - 1f)
 
-    fun has(id: Int): Boolean {
-        val p = pointers[id] ?: return false
-        return !p.releasing
+    private fun find(id: Int): Slot? {
+        for (s in slots) if (s.id == id) return s
+        return null
     }
 
-    fun targetOf(id: Int): FloatArray? {
-        val p = pointers[id] ?: return null
-        if (p.releasing) {
-            val r = p.restart ?: return null
-            return floatArrayOf(r[2], r[3])
+    private fun freePid(): Int {
+        for (p in 0..9) {
+            var used = false
+            for (s in slots) if (s.pid == p) used = true
+            if (!used) return p
         }
-        return floatArrayOf(p.tx, p.ty)
+        return -1
     }
 
-    fun down(id: Int, x: Float, y: Float) {
-        val p = pointers[id]
-        if (p == null) {
-            pointers[id] = Ptr(cx(x), cy(y))
-            pump()
-        } else if (p.releasing) {
-            p.restart = floatArrayOf(cx(x), cy(y), cx(x), cy(y))
-        }
+    private fun send(action: Int) {
+        val n = slots.size
+        val ids = IntArray(n) { slots[it].pid }
+        val xs = FloatArray(n) { slots[it].x }
+        val ys = FloatArray(n) { slots[it].y }
+        ShizukuLink.send(downTime, action, ids, xs, ys)
     }
 
-    fun moveTo(id: Int, x: Float, y: Float) {
-        val p = pointers[id] ?: return
-        if (p.releasing) {
-            val r = p.restart ?: return
-            r[2] = cx(x)
-            r[3] = cy(y)
+    override fun has(id: Int): Boolean = find(id) != null
+
+    override fun targetOf(id: Int): FloatArray? {
+        val s = find(id) ?: return null
+        return floatArrayOf(s.x, s.y)
+    }
+
+    override fun down(id: Int, x: Float, y: Float) {
+        if (find(id) != null) return
+        val pid = freePid()
+        if (pid < 0) return
+        if (slots.isEmpty()) downTime = SystemClock.uptimeMillis()
+        slots.add(Slot(id, pid, cx(x), cy(y)))
+        val action = if (slots.size == 1) {
+            MotionEvent.ACTION_DOWN
         } else {
-            p.tx = cx(x)
-            p.ty = cy(y)
+            MotionEvent.ACTION_POINTER_DOWN or ((slots.size - 1) shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        }
+        send(action)
+    }
+
+    override fun moveTo(id: Int, x: Float, y: Float) {
+        val s = find(id) ?: return
+        s.x = cx(x)
+        s.y = cy(y)
+        markDirty()
+    }
+
+    override fun moveBy(id: Int, dx: Float, dy: Float) {
+        val s = find(id) ?: return
+        s.x = cx(s.x + dx)
+        s.y = cy(s.y + dy)
+        markDirty()
+    }
+
+    override fun up(id: Int) {
+        val idx = slots.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val action = if (slots.size == 1) {
+            MotionEvent.ACTION_UP
+        } else {
+            MotionEvent.ACTION_POINTER_UP or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        }
+        send(action)
+        slots.removeAt(idx)
+        if (slots.isEmpty()) dirty = false
+    }
+
+    private fun markDirty() {
+        dirty = true
+        if (!scheduled) {
+            scheduled = true
+            handler.postDelayed({
+                scheduled = false
+                flush()
+            }, frameMs)
         }
     }
 
-    fun moveBy(id: Int, dx: Float, dy: Float) {
-        val t = targetOf(id) ?: return
-        moveTo(id, t[0] + dx, t[1] + dy)
+    private fun flush() {
+        if (!dirty || slots.isEmpty()) return
+        dirty = false
+        send(MotionEvent.ACTION_MOVE)
     }
 
-    fun up(id: Int) {
-        val p = pointers[id] ?: return
-        p.releasing = true
-        p.restart = null
-        pump()
-    }
-
-    fun releaseAll() {
-        for (p in pointers.values) {
-            p.releasing = true
-            p.restart = null
-        }
-        pump()
-    }
-
-    private fun resetAfterCancel() {
-        val ids = pointers.keys.toList()
-        for (id in ids) {
-            val p = pointers[id] ?: continue
-            if (p.releasing) {
-                pointers.remove(id)
-                val r = p.restart
-                if (r != null) {
-                    val np = Ptr(r[0], r[1])
-                    np.tx = r[2]
-                    np.ty = r[3]
-                    pointers[id] = np
-                }
-            } else {
-                p.stroke = null
-                p.frames = 0
-            }
-        }
-    }
-
-    private fun pump() {
-        try {
-            pumpInner()
-        } catch (e: Exception) {
-            inFlight = false
-            pointers.clear()
-            CrashLog.write(service, "toque", e)
-        }
-    }
-
-    private fun pumpInner() {
-        if (inFlight || pointers.isEmpty()) return
-        val dur = frameMs.coerceAtLeast(8L)
-        val builder = GestureDescription.Builder()
-        val finished = ArrayList<Int>()
-        var added = 0
-        for ((id, p) in pointers) {
-            if (added >= 9) break
-            val path = Path()
-            path.moveTo(p.x, p.y)
-            if (p.tx != p.x || p.ty != p.y) path.lineTo(p.tx, p.ty)
-            val ending = p.releasing && p.frames >= 1
-            val prev = p.stroke
-            val stroke = if (prev == null) {
-                GestureDescription.StrokeDescription(path, 0L, dur, !ending)
-            } else {
-                prev.continueStroke(path, 0L, dur, !ending)
-            }
-            p.stroke = stroke
-            p.x = p.tx
-            p.y = p.ty
-            p.frames++
-            builder.addStroke(stroke)
-            added++
-            if (ending) finished.add(id)
-        }
-        for (id in finished) {
-            val p = pointers.remove(id) ?: continue
-            val r = p.restart
-            if (r != null) {
-                val np = Ptr(r[0], r[1])
-                np.tx = r[2]
-                np.ty = r[3]
-                pointers[id] = np
-            }
-        }
-        inFlight = true
-        val ok = service.dispatchGesture(builder.build(), object : AccessibilityService.GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                inFlight = false
-                pump()
-            }
-
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                inFlight = false
-                resetAfterCancel()
-                handler.postDelayed({ pump() }, 40)
-            }
-        }, null)
-        if (!ok) {
-            inFlight = false
-            resetAfterCancel()
-            handler.postDelayed({ pump() }, 50)
-        }
-    }
-
-    fun destroy() {
+    override fun releaseAll() {
         handler.removeCallbacksAndMessages(null)
-        pointers.clear()
+        scheduled = false
+        dirty = false
+        while (slots.isNotEmpty()) up(slots[slots.size - 1].id)
     }
 }
