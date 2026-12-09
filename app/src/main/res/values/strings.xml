@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Mapeador</string>
+    <string name="service_description">Simula toques na tela para mapear teclado e mouse em jogos.</string>
+</resources>
